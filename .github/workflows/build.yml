@@ -112,11 +112,25 @@ jobs:
       - run: npm test
       - run: npx electron-builder install-app-deps
       - run: npx electron-vite build
-      - name: Package and publish to this repo's Releases
+      # Package first, then upload all three files with one tool. electron-builder's own
+      # publisher uploads files in parallel and races to create the release, which can
+      # leave a release without latest.yml.
+      - run: npx electron-builder --win --publish never
+      - name: Publish to this repo's Releases
         if: needs.pick.outputs.publish == 'true'
-        run: npx electron-builder --win --publish always
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Package only
-        if: needs.pick.outputs.publish != 'true'
-        run: npx electron-builder --win --publish never
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          tag="v${version}"
+          exe="dist/GuDy-Finances-Setup-${version}.exe"
+          files=("$exe" "$exe.blockmap" dist/latest.yml)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --title "GuDy Finances ${version}" \
+              --notes "Windows installer for GuDy Finances ${version}." --target "$GITHUB_SHA"
+          fi
