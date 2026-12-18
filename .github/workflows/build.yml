@@ -1,0 +1,122 @@
+name: Build and release
+
+# Lives in the PUBLIC repo guDy1/gudy-finances-releases. It checks out the
+# PRIVATE source repo with a read-only token, builds the Windows installer, and
+# publishes only the installer, its blockmap and latest.yml to this repo's
+# Releases. Public repos get free Actions minutes; the source is never
+# committed or uploaded here.
+#
+# Runs:
+#   - every hour: builds the newest v* tag in the source repo if it has no release yet
+#   - by hand (Actions -> Build and release -> Run workflow): any branch, tag or
+#     commit; untick "publish" to only run the checks (typecheck, tests, build)
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source branch, tag or commit (empty = newest v* tag)"
+        required: false
+        default: ""
+      publish:
+        description: "Publish a release (untick to only run the checks)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-and-release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: guDy1/gudy-finances
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+      build: ${{ steps.pick.outputs.build }}
+      publish: ${{ steps.pick.outputs.publish }}
+    steps:
+      - id: pick
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+          THIS_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SOURCE_TOKEN}" ]; then
+            echo "::error::Add the SOURCE_REPO_TOKEN secret (read access to ${SOURCE_REPO})."
+            exit 1
+          fi
+          publish=true
+          [ "$EVENT" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH" != "true" ] && publish=false
+          ref="${INPUT_REF:-}"
+          if [ -z "$ref" ]; then
+            ref=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/${SOURCE_REPO}/tags?per_page=100" --jq '.[].name' \
+              | grep -E '^v[0-9]' | sort -V | tail -1 || true)
+          fi
+          if [ -z "$ref" ]; then
+            echo "No v* tag in the source repo yet; nothing to build."
+            echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          build=true
+          if [ "$EVENT" = "schedule" ] && \
+             GH_TOKEN="$THIS_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${ref}" --silent 2>/dev/null; then
+            echo "${ref} is already released."
+            build=false
+          fi
+          echo "Building ${ref} (publish=${publish}, build=${build})"
+          { echo "ref=${ref}"; echo "build=${build}"; echo "publish=${publish}"; } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: pick
+    if: needs.pick.outputs.build == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.pick.outputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      # A tag v0.2.0 must hold package.json version 0.2.0, or the release
+      # would land under a different tag and the hourly run would rebuild forever.
+      - name: Check tag matches package.json
+        if: startsWith(needs.pick.outputs.ref, 'v')
+        shell: bash
+        env:
+          REF: ${{ needs.pick.outputs.ref }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "v${version}" != "$REF" ]; then
+            echo "::error::Tag ${REF} but package.json says ${version}."
+            exit 1
+          fi
+      # Tests run under Node, so build better-sqlite3 for Node first, then
+      # rebuild it for Electron before packaging the installer.
+      - run: npm ci --ignore-scripts
+      - run: npm rebuild better-sqlite3
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx electron-builder install-app-deps
+      - run: npx electron-vite build
+      - name: Package and publish to this repo's Releases
+        if: needs.pick.outputs.publish == 'true'
+        run: npx electron-builder --win --publish always
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Package only
+        if: needs.pick.outputs.publish != 'true'
+        run: npx electron-builder --win --publish never
